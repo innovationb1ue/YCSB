@@ -16,21 +16,34 @@
  */
 package site.ycsb.generator;
 
+import java.util.NavigableSet;
+import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * A CounterGenerator that reports generated integers via lastInt()
- * only after they have been acknowledged.
+ * A {@link CounterGenerator} that only reports a counter value via
+ * {@link #lastValue()} once all previous values have been acknowledged.
+ *
+ * <p>The previous implementation used a fixed size sliding window of
+ * boolean flags to track which values had been acknowledged. That approach
+ * worked well for small numbers of concurrent inserts but would throw a
+ * {@link RuntimeException} if more than {@code WINDOW_SIZE} values were
+ * outstanding at once. When running against large clusters millions of
+ * operations can be in flight concurrently which easily exceeded that
+ * limit.</p>
+ *
+ * <p>This implementation trades additional heap usage for correctness under
+ * high concurrency. A {@link ConcurrentSkipListSet} tracks individual values
+ * that have been acknowledged but cannot yet advance the contiguous
+ * acknowledged sequence. When a value is acknowledged the set is updated and
+ * we attempt to advance {@link #limit} as far as possible. The only bound on
+ * the number of outstanding acknowledgements is available memory, allowing
+ * very large tests without spurious failures.</p>
  */
 public class AcknowledgedCounterGenerator extends CounterGenerator {
-  /** The size of the window of pending id ack's. 2^20 = {@value} */
-  static final int WINDOW_SIZE = Integer.rotateLeft(1, 20);
-
-  /** The mask to use to turn an id into a slot in {@link #window}. */
-  private static final int WINDOW_MASK = WINDOW_SIZE - 1;
 
   private final ReentrantLock lock;
-  private final boolean[] window;
+  private final NavigableSet<Long> pending;
   private volatile long limit;
 
   /**
@@ -38,9 +51,9 @@ public class AcknowledgedCounterGenerator extends CounterGenerator {
    */
   public AcknowledgedCounterGenerator(long countstart) {
     super(countstart);
-    lock = new ReentrantLock();
-    window = new boolean[WINDOW_SIZE];
-    limit = countstart - 1;
+    this.lock = new ReentrantLock();
+    this.pending = new ConcurrentSkipListSet<Long>();
+    this.limit = countstart - 1;
   }
 
   /**
@@ -53,33 +66,25 @@ public class AcknowledgedCounterGenerator extends CounterGenerator {
   }
 
   /**
-   * Make a generated counter value available via lastInt().
+   * Record that a generated counter value has completed.
+   *
+   * @param value The value to acknowledge.
    */
   public void acknowledge(long value) {
-    final int currentSlot = (int)(value & WINDOW_MASK);
-    if (window[currentSlot]) {
-      throw new RuntimeException("Too many unacknowledged insertion keys.");
+    if (value <= limit) {
+      // Already accounted for; nothing to do.
+      return;
     }
 
-    window[currentSlot] = true;
+    pending.add(value);
 
     if (lock.tryLock()) {
-      // move a contiguous sequence from the window
-      // over to the "limit" variable
       try {
-        // Only loop through the entire window at most once.
-        long beforeFirstSlot = (limit & WINDOW_MASK);
-        long index;
-        for (index = limit + 1; index != beforeFirstSlot; ++index) {
-          int slot = (int)(index & WINDOW_MASK);
-          if (!window[slot]) {
-            break;
-          }
-
-          window[slot] = false;
+        long next = limit + 1;
+        while (pending.remove(next)) {
+          limit = next;
+          next++;
         }
-
-        limit = index - 1;
       } finally {
         lock.unlock();
       }
